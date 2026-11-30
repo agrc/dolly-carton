@@ -743,15 +743,51 @@ class TestStartSpatialIndexRebuild:
         gis.session.get.assert_not_called()
 
     @pytest.mark.parametrize(
+        "layer_url",
+        [
+            "http://example.arcgis.com/org/arcgis/rest/services/Test/FeatureServer/0",
+            "https://user@example.arcgis.com/org/arcgis/rest/services/Test/FeatureServer/0",
+            "https://example.arcgis.com/org/arcgis/rest/services/Test/FeatureServer/0?token=secret",
+            "https://example.arcgis.com/org/arcgis/rest/services/Test/FeatureServer/0#fragment",
+            "https://example.arcgis.com/FeatureServer/0",
+        ],
+    )
+    def test_rejects_invalid_layer_url_without_submitting(
+        self, rebuild_inputs, layer_url
+    ):
+        layer, gis, _ = rebuild_inputs
+        layer.url = layer_url
+
+        with pytest.raises(ValueError, match="Invalid feature layer URL"):
+            start_spatial_index_rebuild(layer, gis)
+
+        gis.session.post.assert_not_called()
+
+    def test_rejects_redirect_without_following_it(self, rebuild_inputs):
+        layer, gis, response = rebuild_inputs
+        response.status_code = 302
+
+        with pytest.raises(
+            RuntimeError, match="Unexpected rebuild submission status: 302"
+        ):
+            start_spatial_index_rebuild(layer, gis)
+
+        assert gis.session.post.call_args.kwargs["allow_redirects"] is False
+        response.json.assert_not_called()
+
+    @pytest.mark.parametrize(
         "job_url",
         [
             None,
             "",
             "/relative/job",
+            "https://[::1",
             "http://example.arcgis.com/org/arcgis/rest/admin/services/Test/FeatureServer/0/updateDefinition/job-123",
             "https://other.example.com/org/arcgis/rest/admin/services/Test/FeatureServer/0/updateDefinition/job-123",
+            "https://user@example.arcgis.com/org/arcgis/rest/admin/services/Test/FeatureServer/0/updateDefinition/job-123",
             "https://example.arcgis.com/org/arcgis/rest/admin/services/Test/FeatureServer/0/updateDefinition",
             "https://example.arcgis.com/org/arcgis/rest/admin/services/Test/FeatureServer/0/updateDefinition/job-123?token=secret",
+            "https://example.arcgis.com/org/arcgis/rest/admin/services/Test/FeatureServer/0/updateDefinition/job-123#fragment",
             "https://example.arcgis.com/org/arcgis/rest/admin/services/Other/FeatureServer/0/updateDefinition/job-123",
         ],
     )
