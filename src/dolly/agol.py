@@ -1,10 +1,13 @@
+import json
 import logging
 import os
+import re
 import zipfile
 from datetime import datetime
 from math import isfinite
 from pathlib import Path
 from typing import cast
+from urllib.parse import urlsplit, urlunsplit
 
 from arcgis.features import FeatureLayer, FeatureLayerCollection, Table
 from arcgis.gis import GIS, Item
@@ -401,6 +404,80 @@ def get_spatial_index(layer: FeatureLayer) -> dict[str, str]:
     return {"name": name, "fields": fields}
 
 
+def start_spatial_index_rebuild(layer: FeatureLayer, gis_connection: GIS) -> str:
+    """Submit an asynchronous index rebuild and return its job URL."""
+    layer_url = urlsplit(layer.url)
+    admin_path, substitutions = re.subn(
+        r"/rest/services/",
+        "/rest/admin/services/",
+        layer_url.path,
+        count=1,
+        flags=re.IGNORECASE,
+    )
+    if (
+        layer_url.scheme != "https"
+        or not layer_url.hostname
+        or layer_url.username is not None
+        or layer_url.password is not None
+        or layer_url.query
+        or layer_url.fragment
+        or substitutions != 1
+    ):
+        raise ValueError("Invalid feature layer URL for spatial index rebuild")
+
+    update_path = f"{admin_path.rstrip('/')}/updateDefinition"
+    update_url = urlunsplit((layer_url.scheme, layer_url.netloc, update_path, "", ""))
+    # The SDK's future=True starts a polling thread; submit directly instead.
+    response = gis_connection.session.post(
+        update_url,
+        data={
+            "f": "json",
+            "updateDefinition": json.dumps({"indexes": [get_spatial_index(layer)]}),
+            "async": "true",
+        },
+        timeout=AGOL_CALL_TIMEOUT,
+        allow_redirects=False,
+    )
+    response.raise_for_status()
+    if not 200 <= response.status_code < 300:
+        raise RuntimeError(
+            f"Unexpected rebuild submission status: {response.status_code}"
+        )
+    result = response.json()
+    if not isinstance(result, dict) or result.get("error"):
+        raise RuntimeError(
+            f"Spatial index rebuild submission failed for {layer.url}: {result}"
+        )
+
+    job_url = next(
+        (value for key, value in result.items() if key.lower() == "statusurl"), None
+    )
+    if not isinstance(job_url, str):
+        raise TypeError(f"Spatial index rebuild returned no job URL for {layer.url}")
+    try:
+        job = urlsplit(job_url)
+        job_suffix = job.path[len(update_path) + 1 :]
+        valid_job = (
+            job.scheme == "https"
+            and job.netloc.lower() == layer_url.netloc.lower()
+            and job.username is None
+            and job.password is None
+            and not job.query
+            and not job.fragment
+            and job.path.lower().startswith(update_path.lower() + "/")
+            and re.fullmatch(r"[A-Za-z0-9_-]+", job_suffix) is not None
+        )
+    except ValueError:
+        valid_job = False
+    if not valid_job:
+        raise RuntimeError(
+            f"Spatial index rebuild returned an invalid job URL for {layer.url}"
+        )
+
+    logger.info("Started spatial index rebuild for %s: %s", layer.url, job_url)
+    return job_url
+
+
 def ensure_feature_layer_extent(
     layer: FeatureLayer, *, force_rebuild: bool = False
 ) -> bool:
@@ -547,8 +624,10 @@ def update_feature_services(
         gis_connection: GIS connection
 
     Returns:
-        Tables whose data update, extent verification, and hash persistence succeeded,
-        excluding detected zero-feature results and source/destination count mismatches.
+        Tables whose data update and hash persistence succeeded, and whose spatial
+        index rebuild was accepted when applicable. Excludes detected zero-feature
+        results and source/destination count mismatches. Rebuild completion is not
+        verified.
     """
     summary = get_current_summary()
     has_errors = False
@@ -623,7 +702,7 @@ def update_feature_services(
                             continue
 
                 if agol_items_lookup[table]["geometry_type"] != "STAND ALONE":
-                    ensure_feature_layer_extent(service_item, force_rebuild=True)
+                    start_spatial_index_rebuild(service_item, gis_connection)
 
                 set_table_hash(table, current_hashes[table])
                 logger.info(f"Successfully updated feature service for {table}")

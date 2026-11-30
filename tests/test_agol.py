@@ -1,3 +1,4 @@
+import json
 import zipfile
 from pathlib import Path
 from unittest.mock import ANY, Mock, call, patch
@@ -19,6 +20,7 @@ from dolly.agol import (
     _upload_item_to_agol,
     ensure_feature_layer_extent,
     get_gis_connection,
+    start_spatial_index_rebuild,
 )
 
 
@@ -703,6 +705,83 @@ def spatial_layer():
     return layer
 
 
+class TestStartSpatialIndexRebuild:
+    @pytest.fixture
+    def rebuild_inputs(self, spatial_layer):
+        spatial_layer.url = (
+            "https://example.arcgis.com/org/arcgis/rest/services/Test/FeatureServer/0"
+        )
+        gis = Mock()
+        response = gis.session.post.return_value
+        response.status_code = 200
+        response.json.return_value = {
+            "statusURL": (
+                "https://example.arcgis.com/org/ArcGIS/rest/admin/services/"
+                "Test/FeatureServer/0/updateDefinition/job-123"
+            )
+        }
+        return spatial_layer, gis, response
+
+    def test_submits_asynchronously_without_polling(self, rebuild_inputs):
+        layer, gis, response = rebuild_inputs
+
+        assert start_spatial_index_rebuild(layer, gis) == response.json()["statusURL"]
+
+        gis.session.post.assert_called_once()
+        args, kwargs = gis.session.post.call_args
+        assert args[0] == (
+            "https://example.arcgis.com/org/arcgis/rest/admin/services/"
+            "Test/FeatureServer/0/updateDefinition"
+        )
+        assert kwargs["data"]["async"] == "true"
+        assert json.loads(kwargs["data"]["updateDefinition"]) == {
+            "indexes": [{"name": "shape_idx", "fields": "Shape"}]
+        }
+        assert kwargs["allow_redirects"] is False
+        response.raise_for_status.assert_called_once()
+        layer.manager.update_definition.assert_not_called()
+        gis.session.get.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "job_url",
+        [
+            None,
+            "",
+            "/relative/job",
+            "http://example.arcgis.com/org/arcgis/rest/admin/services/Test/FeatureServer/0/updateDefinition/job-123",
+            "https://other.example.com/org/arcgis/rest/admin/services/Test/FeatureServer/0/updateDefinition/job-123",
+            "https://example.arcgis.com/org/arcgis/rest/admin/services/Test/FeatureServer/0/updateDefinition",
+            "https://example.arcgis.com/org/arcgis/rest/admin/services/Test/FeatureServer/0/updateDefinition/job-123?token=secret",
+            "https://example.arcgis.com/org/arcgis/rest/admin/services/Other/FeatureServer/0/updateDefinition/job-123",
+        ],
+    )
+    def test_rejects_missing_or_invalid_job_url(self, rebuild_inputs, job_url):
+        layer, gis, response = rebuild_inputs
+        response.json.return_value = {"statusURL": job_url}
+
+        with pytest.raises((RuntimeError, TypeError), match="job URL"):
+            start_spatial_index_rebuild(layer, gis)
+
+        gis.session.post.assert_called_once()
+
+    @pytest.mark.parametrize("body", [{"error": {"message": "failed"}}, [], {}])
+    def test_rejects_unsuccessful_submission(self, rebuild_inputs, body):
+        layer, gis, response = rebuild_inputs
+        response.json.return_value = body
+
+        with pytest.raises((RuntimeError, TypeError), match="rebuild"):
+            start_spatial_index_rebuild(layer, gis)
+
+    def test_http_failure_does_not_retry_submission(self, rebuild_inputs):
+        layer, gis, response = rebuild_inputs
+        response.raise_for_status.side_effect = RuntimeError("HTTP failure")
+
+        with pytest.raises(RuntimeError, match="HTTP failure"):
+            start_spatial_index_rebuild(layer, gis)
+
+        gis.session.post.assert_called_once()
+
+
 class TestFeatureLayerExtents:
     @pytest.mark.parametrize("extent_exists", [False, True])
     def test_rebuilds_spatial_index_and_verifies_extent(
@@ -848,6 +927,63 @@ class TestFeatureLayerExtents:
 class TestUpdateFeatureServices:
     """Test cases for the update_feature_services function."""
 
+    @pytest.mark.parametrize("valid_job", [True, False])
+    def test_hash_advances_only_after_rebuild_job_is_accepted(
+        self, monkeypatch, spatial_layer, valid_job
+    ):
+        from dolly import agol
+
+        table = "sgid.location.addresspoints"
+        lookup = {
+            table: {
+                "item_id": "address-points",
+                "published_name": "Utah Address Points",
+                "geometry_type": "POINT",
+            }
+        }
+        spatial_layer.url = (
+            "https://example.arcgis.com/org/arcgis/rest/services/Test/FeatureServer/0"
+        )
+        gis = Mock()
+        response = gis.session.post.return_value
+        response.status_code = 200
+        response.json.return_value = (
+            {
+                "statusURL": (
+                    "https://example.arcgis.com/org/arcgis/rest/admin/services/"
+                    "Test/FeatureServer/0/updateDefinition/job-123"
+                )
+            }
+            if valid_job
+            else {}
+        )
+        set_hash = Mock()
+        monkeypatch.setattr(agol, "get_current_summary", Mock(return_value=None))
+        monkeypatch.setattr(agol, "_get_service_item_from_agol", Mock())
+        monkeypatch.setattr(
+            agol, "_get_appropriate_service_layer", Mock(return_value=spatial_layer)
+        )
+        monkeypatch.setattr(agol, "_truncate_and_append", Mock(return_value=True))
+        monkeypatch.setattr(
+            agol, "_count_features_in_agol_service", Mock(return_value=5)
+        )
+        monkeypatch.setattr(agol, "set_table_hash", set_hash)
+        gdb_item = Mock()
+
+        updated = agol.update_feature_services(
+            gdb_item, [table], lookup, {table: "hash"}, {table: 5}, gis
+        )
+
+        assert updated == ({table} if valid_job else set())
+        if valid_job:
+            set_hash.assert_called_once_with(table, "hash")
+        else:
+            set_hash.assert_not_called()
+            gdb_item.delete.assert_not_called()
+        gis.session.post.assert_called_once()
+        gis.session.get.assert_not_called()
+        spatial_layer.query.assert_not_called()
+
     @pytest.mark.parametrize("invalid_count", [0, 9])
     def test_invalid_feature_counts_do_not_persist_hash_or_report_success(
         self, monkeypatch, invalid_count
@@ -874,8 +1010,8 @@ class TestUpdateFeatureServices:
         monkeypatch.setattr(agol, "_get_service_item_from_agol", Mock())
         monkeypatch.setattr(agol, "_get_appropriate_service_layer", Mock())
         monkeypatch.setattr(agol, "_truncate_and_append", Mock(return_value=True))
-        ensure_extent = Mock()
-        monkeypatch.setattr(agol, "ensure_feature_layer_extent", ensure_extent)
+        start_rebuild = Mock()
+        monkeypatch.setattr(agol, "start_spatial_index_rebuild", start_rebuild)
         monkeypatch.setattr(
             agol,
             "_count_features_in_agol_service",
@@ -894,7 +1030,7 @@ class TestUpdateFeatureServices:
         )
 
         assert updated == {valid_table}
-        ensure_extent.assert_called_once()
+        start_rebuild.assert_called_once()
         set_hash.assert_called_once_with(valid_table, "hash2")
         summary.add_table_updated.assert_called_once_with(valid_table, "roads")
         if invalid_count == 0:
@@ -908,7 +1044,7 @@ class TestUpdateFeatureServices:
             )
         gdb_item.delete.assert_not_called()
 
-    @patch("dolly.agol.ensure_feature_layer_extent")
+    @patch("dolly.agol.start_spatial_index_rebuild")
     @patch("dolly.agol._count_features_in_agol_service")
     @patch("dolly.agol.set_table_hash")
     @patch("dolly.agol.retry")
@@ -927,7 +1063,7 @@ class TestUpdateFeatureServices:
         mock_retry,
         mock_set_table_hash,
         mock_count_features,
-        mock_ensure_extent,
+        mock_start_rebuild,
     ):
         """Test successful update of feature services."""
         # Setup mocks
@@ -986,9 +1122,9 @@ class TestUpdateFeatureServices:
         assert mock_get_service_item.call_count == 2
         assert mock_get_service_layer.call_count == 2
         assert mock_truncate_and_append.call_count == 2
-        assert mock_ensure_extent.call_args_list == [
-            call(mock_service1, force_rebuild=True),
-            call(mock_service2, force_rebuild=True),
+        assert mock_start_rebuild.call_args_list == [
+            call(mock_service1, mock_gis),
+            call(mock_service2, mock_gis),
         ]
 
         # Verify cleanup - gdb item should be deleted
@@ -1017,7 +1153,7 @@ class TestUpdateFeatureServices:
         }
         summary = Mock()
         set_hash = Mock()
-        ensure_extent = Mock(side_effect=[RuntimeError("index rebuild failed"), True])
+        start_rebuild = Mock(side_effect=[RuntimeError("index rebuild failed"), "url"])
         monkeypatch.setattr(agol, "get_current_summary", Mock(return_value=summary))
         monkeypatch.setattr(agol, "_get_service_item_from_agol", Mock())
         monkeypatch.setattr(agol, "_get_appropriate_service_layer", Mock())
@@ -1025,7 +1161,7 @@ class TestUpdateFeatureServices:
         monkeypatch.setattr(
             agol, "_count_features_in_agol_service", Mock(return_value=5)
         )
-        monkeypatch.setattr(agol, "ensure_feature_layer_extent", ensure_extent)
+        monkeypatch.setattr(agol, "start_spatial_index_rebuild", start_rebuild)
         monkeypatch.setattr(agol, "set_table_hash", set_hash)
         gdb_item = Mock()
 
@@ -1057,7 +1193,7 @@ class TestUpdateFeatureServices:
                 "geometry_type": "STAND ALONE",
             }
         }
-        ensure_extent = Mock()
+        start_rebuild = Mock()
         set_hash = Mock()
         monkeypatch.setattr(agol, "get_current_summary", Mock(return_value=None))
         monkeypatch.setattr(agol, "_get_service_item_from_agol", Mock())
@@ -1066,7 +1202,7 @@ class TestUpdateFeatureServices:
         monkeypatch.setattr(
             agol, "_count_features_in_agol_service", Mock(return_value=5)
         )
-        monkeypatch.setattr(agol, "ensure_feature_layer_extent", ensure_extent)
+        monkeypatch.setattr(agol, "start_spatial_index_rebuild", start_rebuild)
         monkeypatch.setattr(agol, "set_table_hash", set_hash)
 
         updated = agol.update_feature_services(
@@ -1074,7 +1210,7 @@ class TestUpdateFeatureServices:
         )
 
         assert updated == {table}
-        ensure_extent.assert_not_called()
+        start_rebuild.assert_not_called()
         set_hash.assert_called_once_with(table, "hash")
 
     @patch("dolly.agol._get_service_item_from_agol")
