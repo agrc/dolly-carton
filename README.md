@@ -46,10 +46,11 @@ Collection: dolly-carton
 		}
 ```
 
-This enables reliable retry semantics: only fully successful tables advance their stored hash.
-After a feature layer update, Dolly rebuilds its spatial index and verifies the
-layer definition's extent before saving the hash.
-Standalone tables and layers without spatial features do not need an extent.
+Only successfully processed tables advance their stored hash. After a spatial
+feature layer update, Dolly submits an asynchronous spatial-index rebuild and
+advances the hash once ArcGIS returns a valid job URL. Dolly does not wait for
+or verify completion, so a later rebuild failure will not trigger a retry.
+Standalone tables do not need a spatial-index rebuild.
 
 ## Setup
 
