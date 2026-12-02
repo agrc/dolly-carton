@@ -512,6 +512,27 @@ class TestSlackIntegration:
         assert "✅ *Updated Tables*" in payload_str
         assert "🚀 *Published Tables*" in payload_str
 
+    def test_build_slack_messages_with_error_agol_links(self):
+        """Test building Slack message with AGOL links for errored tables."""
+        summary = ProcessSummary()
+        summary.add_table_error(
+            "sgid.test.table1",
+            "update",
+            "Connection failed",
+            item_id="583c0f4888d44f0a90791282b2a69829",
+        )
+        summary.add_table_error("sgid.test.table2", "publish", "No item available")
+
+        payload_str = json.dumps(
+            json.loads(summary.build_slack_messages()[0].json()), ensure_ascii=False
+        )
+
+        assert (
+            "<https://utah.maps.arcgis.com/home/item.html?id=583c0f4888d44f0a90791282b2a69829|`sgid.test.table1`>"
+            in payload_str
+        )
+        assert "• `sgid.test.table2`" in payload_str
+
     def test_build_slack_messages_with_long_table_list(self):
         """Test building a message with many tables that exceed Slack block limits."""
         summary = ProcessSummary()
