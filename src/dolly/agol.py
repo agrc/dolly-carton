@@ -634,13 +634,14 @@ def update_feature_services(
     updated_tables: set[str] = set()
     for table in tables:
         # Get the AGOL item for this table
+        item_id = agol_items_lookup.get(table, {}).get("item_id")
         item = _get_service_item_from_agol(table, agol_items_lookup, gis_connection)
         if item is None:
             has_errors = True
             error_msg = "No entry in AGOLItems with this table name"
             logger.error(f"Failed to update feature service for {table}: {error_msg}")
             if summary:
-                summary.add_table_error(table, "update", error_msg)
+                summary.add_table_error(table, "update", error_msg, item_id=item_id)
             continue
 
         try:
@@ -670,7 +671,7 @@ def update_feature_services(
                     f"Failed to update feature service for {table}: {error_msg}"
                 )
                 if summary:
-                    summary.add_table_error(table, "update", error_msg)
+                    summary.add_table_error(table, "update", error_msg, item_id=item_id)
             else:
                 # Count features after append and compare with source
                 post_append_count = _count_features_in_agol_service(service_item)
@@ -684,7 +685,9 @@ def update_feature_services(
                         error_msg = f"Target service {table} has 0 features after append - this may indicate a data loss issue"
                         logger.error(f"📊 {error_msg}")
                         if summary:
-                            summary.add_table_error(table, "zero_features", error_msg)
+                            summary.add_table_error(
+                                table, "zero_features", error_msg, item_id=item_id
+                            )
                         has_errors = True
                         continue
                     else:
@@ -693,7 +696,7 @@ def update_feature_services(
                         if source_count >= 0 and source_count != post_append_count:
                             if summary:
                                 summary.add_feature_count_mismatch(
-                                    table, source_count, post_append_count
+                                    table, source_count, post_append_count, item_id
                                 )
                             logger.error(
                                 f"📊 Feature count mismatch for {table}: Source {source_count:,} != Final {post_append_count:,}"
@@ -714,7 +717,7 @@ def update_feature_services(
             logger.exception(f"Failed to update feature service for {table}")
             has_errors = True
             if summary:
-                summary.add_table_error(table, "update", str(e))
+                summary.add_table_error(table, "update", str(e), item_id=item_id)
             continue
 
     if not has_errors:
@@ -861,7 +864,7 @@ def publish_new_feature_services(
             error_msg = "Failed to configure published service"
             logger.error(f"Failed to publish feature service for {table}: {error_msg}")
             if summary:
-                summary.add_table_error(table, "publish", error_msg)
+                summary.add_table_error(table, "publish", error_msg, item_id=item.id)
             continue
 
         try:
@@ -875,7 +878,7 @@ def publish_new_feature_services(
         except Exception as error:
             logger.exception(f"Failed to finish publishing feature service for {table}")
             if summary:
-                summary.add_table_error(table, "publish", str(error))
+                summary.add_table_error(table, "publish", str(error), item_id=item.id)
             continue
 
         logger.info(f"Published new feature service for {table} with item ID {item.id}")
