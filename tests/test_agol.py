@@ -1076,7 +1076,7 @@ class TestUpdateFeatureServices:
             )
         else:
             summary.add_feature_count_mismatch.assert_called_once_with(
-                invalid_table, 10, invalid_count
+                invalid_table, 10, invalid_count, "cemeteries"
             )
         gdb_item.delete.assert_not_called()
 
@@ -1213,7 +1213,7 @@ class TestUpdateFeatureServices:
         assert updated == {successful}
         set_hash.assert_called_once_with(successful, "hash2")
         summary.add_table_error.assert_called_once_with(
-            failed, "update", "index rebuild failed"
+            failed, "update", "index rebuild failed", item_id="cemeteries"
         )
         summary.add_table_updated.assert_called_once_with(successful, "roads")
         gdb_item.delete.assert_not_called()
@@ -1765,7 +1765,7 @@ class TestPublishNewFeatureServices:
         set_hash.assert_not_called()
         summary.add_table_published.assert_not_called()
         summary.add_table_error.assert_called_once_with(
-            table, "publish", "extent failed"
+            table, "publish", "extent failed", item_id="new-item"
         )
 
     @patch("dolly.agol._create_and_publish_service")

@@ -51,6 +51,7 @@ class ProcessSummary:
     # AGOL item IDs for linking (parallel arrays to tables_updated/published)
     updated_item_ids: list[str | None] = field(default_factory=list)
     published_item_ids: list[str | None] = field(default_factory=list)
+    error_item_ids: list[str | None] = field(default_factory=list)
 
     # Error details
     update_errors: list[str] = field(default_factory=list)
@@ -83,10 +84,21 @@ class ProcessSummary:
             self.tables_published.append(table)
             self.published_item_ids.append(item_id)
 
-    def add_table_error(self, table: str, error_type: str, error_message: str) -> None:
+    def add_table_error(
+        self,
+        table: str,
+        error_type: str,
+        error_message: str,
+        item_id: str | None = None,
+    ) -> None:
         """Add a table that encountered an error during processing."""
         if table not in self.tables_with_errors:
             self.tables_with_errors.append(table)
+            self.error_item_ids.append(item_id)
+        elif item_id:
+            index = self.tables_with_errors.index(table)
+            if not self.error_item_ids[index]:
+                self.error_item_ids[index] = item_id
 
         error_detail = f"{table}: {error_message}"
         if error_type == "update":
@@ -99,7 +111,11 @@ class ProcessSummary:
         self.global_errors.append(error_message)
 
     def add_feature_count_mismatch(
-        self, table: str, source_count: int, final_count: int
+        self,
+        table: str,
+        source_count: int,
+        final_count: int,
+        item_id: str | None = None,
     ) -> None:
         """Add a feature count mismatch error for a table."""
         # Add it as a table error
@@ -107,6 +123,7 @@ class ProcessSummary:
             table,
             "update",
             f"Feature count mismatch - source (internal): {source_count} -> destination (AGOL): {final_count}",
+            item_id,
         )
 
     def get_total_elapsed_time(self) -> timedelta:
@@ -287,8 +304,9 @@ class ProcessSummary:
 
         if self.tables_with_errors:
             message.add(SectionBlock(text="🚨 *Tables with Errors*"))
-            for table in self.tables_with_errors:
-                message.add(SectionBlock(text=f"• `{table}`"))
+            self._add_table_blocks(
+                message, self.tables_with_errors, self.error_item_ids
+            )
 
         if self.update_errors:
             message.add(SectionBlock(text="*🔧 Update Error Details:*"))
